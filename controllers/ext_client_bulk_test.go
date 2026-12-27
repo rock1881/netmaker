@@ -86,7 +86,8 @@ func TestBulkCreateExtClients(t *testing.T) {
 
 	seen := make(map[string]struct{}, count)
 	ids := make(map[string]struct{}, count)
-	for _, c := range resp.Created {
+	for i, c := range resp.Created {
+		assert.Equal(t, fmt.Sprintf("10.201.3.%d", 254-i), c.Address)
 		assert.Equal(t, network.Name, c.Network)
 		assert.Equal(t, node.ID, c.IngressGatewayID)
 		assert.NotEmpty(t, c.Address)
@@ -350,6 +351,7 @@ func TestAllocateExtclientIP_DenseViaHandlerPath(t *testing.T) {
 	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.NotNil(t, ip)
+	require.Equal(t, addr.String(), ip.String())
 	assert.Less(t, elapsed, 2*time.Second, "allocation took %s", elapsed)
 	require.NoError(t, orch.ReleaseIP(ctx, network, ip.String(), schema.IPOwnerExtClient, owner))
 }

@@ -24,9 +24,8 @@ const (
 	IPv6 IPFamily = 6
 )
 
-// IPPool tracks the allocation cursor of a network's address range, for one
-// IP family. Nodes and extclients are allocated upwards from the start of the
-// range.
+// IPPool tracks the forward allocation cursor for one network and IP family.
+// IPv4 extclients share the pool lock but leave this cursor unchanged.
 //
 // The pool row is locked for the duration of an allocation, which serializes
 // allocations on a network across all server replicas.

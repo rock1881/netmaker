@@ -42,9 +42,8 @@ var (
 // pool row, and the allocations table's unique index guarantees that an address
 // is never handed out twice.
 //
-// Nodes and extclients are allocated from the start of the network's range.
-// Released (orphaned) addresses are reused first, the lowest one; otherwise
-// addresses are allocated upwards by the pool's cursor.
+// IPv4 extclients take the highest available address without moving the
+// cursor. Nodes and IPv6 allocations continue to fill gaps from the low end.
 //
 // Addresses must be allocated (or claimed) before the node or extclient using
 // them is saved, and released when it is deleted, so that every address in use
@@ -200,6 +199,10 @@ func (n *NetworkOrchestrator) allocateOnce(ctx context.Context, network *schema.
 		}
 
 		var err error
+		if family == schema.IPv4 && ownerType == schema.IPOwnerExtClient {
+			addr, err = n.allocateExtclientFromEnd(txCtx, network, pool, ownerID)
+			return err
+		}
 		addr, err = n.allocateOrphaned(txCtx, pool, ownerType, ownerID)
 		if errors.Is(err, ErrNoOrphanedIP) {
 			addr, err = n.allocateFromCursor(txCtx, network, pool, ownerType, ownerID)
@@ -278,9 +281,80 @@ func ipPoolCursor(allocated map[netip.Addr]struct{}, first, last netip.Addr) (cu
 	return cursor
 }
 
-// ipAllocationWindow is how many allocated addresses allocateFromCursor
+// ipAllocationWindow is how many allocated addresses each allocator
 // fetches at a time, while looking for the next address that isn't allocated.
 const ipAllocationWindow = 256
+
+// allocateExtclientFromEnd selects the highest usable free IPv4 address under
+// the same pool lock as node allocation. A released address competes with
+// never-used addresses in numeric order. The forward cursor stays unchanged.
+func (n *NetworkOrchestrator) allocateExtclientFromEnd(ctx context.Context, network *schema.Network, pool *schema.IPPool, ownerID string) (netip.Addr, error) {
+	first, last, err := network.UsableIPRange(pool.Family)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	alloc := &schema.IPAllocation{
+		TenantID: pool.TenantID, NetworkID: pool.NetworkID, Family: pool.Family,
+		State: schema.IPAttached, OwnerType: schema.IPOwnerExtClient, OwnerID: ownerID,
+	}
+	for retry := false; ; retry = true {
+		addr, reuse, err := highestFreeAddress(ctx, alloc, first, last)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		// Imported peers may predate the allocation ledger. Check just the
+		// candidate, and backfill missing leases once if it is already in use.
+		match := func(q *gorm.DB) *gorm.DB {
+			return q.Where("address = ? OR address LIKE ?", addr.String(), addr.String()+"/%")
+		}
+		clients, err := (&schema.Extclient{NetworkID: pool.NetworkID}).CountByNetwork(ctx, match)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		nodes, err := (&schema.Node{}).Count(ctx, dbtypes.WithFilter("network_id", pool.NetworkID), match)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		if clients+nodes > 0 {
+			if retry {
+				return netip.Addr{}, ErrIPAlreadyAllocated
+			}
+			if err := n.syncNetworkIPAllocations(ctx, network); err != nil {
+				return netip.Addr{}, err
+			}
+			continue
+		}
+		alloc.SetAddress(addr)
+		if reuse {
+			return addr, alloc.Attach(ctx)
+		}
+		return addr, alloc.Create(ctx)
+	}
+}
+
+// highestFreeAddress walks the occupied suffix in descending, bounded pages.
+// The boolean reports whether the result already has an orphaned ledger row.
+func highestFreeAddress(ctx context.Context, alloc *schema.IPAllocation, first, addr netip.Addr) (netip.Addr, bool, error) {
+	for addr.IsValid() && !addr.Less(first) {
+		window, err := alloc.ListAllocationsDescending(ctx, first, addr, ipAllocationWindow)
+		if err != nil {
+			return netip.Addr{}, false, err
+		}
+		for _, existing := range window {
+			if existing.Address() != addr {
+				return addr, false, nil
+			}
+			if existing.State == schema.IPOrphaned {
+				return addr, true, nil
+			}
+			addr = addr.Prev()
+		}
+		if len(window) < ipAllocationWindow && addr.IsValid() && !addr.Less(first) {
+			return addr, false, nil
+		}
+	}
+	return netip.Addr{}, false, ErrIPPoolExhausted
+}
 
 // allocateFromCursor allocates the next address after the pool's cursor,
 // skipping attached addresses (e.g. claimed custom addresses) and

@@ -59,6 +59,7 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateExtclientIP_DenseFromCIDREnd()
 	c.Require().NoError(err)
 	c.Require().NotNil(allocated)
 	c.Require().NotContains(used, allocated.String())
+	c.Require().Equal(addr.String(), allocated.String())
 	c.Require().Less(elapsed, 2*time.Second, "dense allocation took %s", elapsed)
 
 	owner1 := uuid.NewString()

@@ -72,13 +72,13 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateIPv4() {
 	}
 
 	c.Run("Cursor", func() {
-		// nodes and extclients share the cursor.
+		// Nodes and extclients meet in the middle.
 		c.Require().Equal("10.10.0.1", allocate(true).String())
 		c.Require().Equal("10.10.0.2", allocate(true).String())
-		c.Require().Equal("10.10.0.3", allocate(false).String())
-		c.Require().Equal("10.10.0.4", allocate(false).String())
-		c.Require().Equal("10.10.0.5", allocate(true).String())
 		c.Require().Equal("10.10.0.6", allocate(false).String())
+		c.Require().Equal("10.10.0.5", allocate(false).String())
+		c.Require().Equal("10.10.0.3", allocate(true).String())
+		c.Require().Equal("10.10.0.4", allocate(false).String())
 	})
 
 	c.Run("Exhausted", func() {
@@ -92,8 +92,8 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateIPv4() {
 		c.Require().NoError(c.releaseIP(network, "10.10.0.2", owners))
 		c.Require().NoError(c.releaseIP(network, "10.10.0.5/29", owners))
 
-		c.Require().Equal("10.10.0.2", allocate(false).String())
-		c.Require().Equal("10.10.0.5", allocate(true).String())
+		c.Require().Equal("10.10.0.5", allocate(false).String())
+		c.Require().Equal("10.10.0.2", allocate(true).String())
 		_, err := c.allocateIP(network, true, owners)
 		c.Require().ErrorIs(err, ErrIPPoolExhausted)
 	})
@@ -113,24 +113,50 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateOrphanedIPFirst() {
 	for i := 1; i <= 10; i++ {
 		allocate(true, fmt.Sprintf("10.11.0.%d", i))
 	}
-	allocate(false, "10.11.0.11")
-	allocate(false, "10.11.0.12")
-	for _, address := range []string{"10.11.0.9", "10.11.0.10", "10.11.0.2", "10.11.0.11", "10.11.0.12"} {
+	allocate(false, "10.11.0.254")
+	allocate(false, "10.11.0.253")
+	for _, address := range []string{"10.11.0.9", "10.11.0.10", "10.11.0.2", "10.11.0.253", "10.11.0.254"} {
 		c.Require().NoError(c.releaseIP(network, address, owners))
 	}
 
-	// orphaned addresses are reused before the cursor advances, the lowest
-	// first whichever peer released it (compared numerically, .9 comes before
-	// .10).
+	// Each direction reuses its own nearest gaps in numeric order.
 	allocate(true, "10.11.0.2")
-	allocate(false, "10.11.0.9")
+	allocate(false, "10.11.0.254")
+	allocate(true, "10.11.0.9")
+	allocate(false, "10.11.0.253")
+	allocate(false, "10.11.0.252")
 	allocate(true, "10.11.0.10")
-	allocate(false, "10.11.0.11")
-	allocate(true, "10.11.0.12")
+	allocate(true, "10.11.0.11")
+}
 
-	// with no orphaned addresses left, the cursor resumes.
-	allocate(true, "10.11.0.13")
-	allocate(false, "10.11.0.14")
+// A previous low-address config is moved to the gap below the highest
+// address. Its old lease must be available to nodes, even after a restart.
+func (c *CENodeOrchestratorTestSuite) TestExtclientIPv4MigrationGap() {
+	network := c.createNetwork("network-config-move", "10.16.0.0/24", "")
+	defer testutils.DeleteNetwork(c.T(), c.ctx, network)
+	orch := GetRepository().NetworkOrchestrator()
+	owners := make(map[string]IPOwner)
+	for i := 1; i <= 8; i++ {
+		_, err := c.allocateIP(network, true, owners)
+		c.Require().NoError(err)
+	}
+	c.Require().NoError(c.releaseIP(network, "10.16.0.8", owners))
+	for _, suffix := range []int{250, 251, 252, 254} {
+		c.Require().NoError(orch.ClaimIP(c.ctx, network, fmt.Sprintf("10.16.0.%d", suffix), schema.IPOwnerExtClient, uuid.NewString()))
+	}
+	ip, err := orch.AllocateExtclientIP(c.ctx, network, "moved")
+	c.Require().NoError(err)
+	c.Require().Equal("10.16.0.253", ip.String())
+	c.Require().ErrorIs(orch.ClaimIP(c.ctx, network, ip.String(), schema.IPOwnerNode, "other"), ErrIPAlreadyAllocated)
+	ip, err = orch.AllocateExtclientIP(c.ctx, network, "next")
+	c.Require().NoError(err)
+	c.Require().Equal("10.16.0.249", ip.String())
+	pool := &schema.IPPool{TenantID: network.TenantID, NetworkID: network.ID, Family: schema.IPv4}
+	c.Require().NoError(pool.Get(c.ctx))
+	c.Require().Equal("10.16.0.8", pool.Cursor)
+	ip, err = orch.AllocateNodeIP(c.ctx, network, "joining-node")
+	c.Require().NoError(err)
+	c.Require().Equal("10.16.0.8", ip.String())
 }
 
 // TestAllocateOrphanedIPBeyondCursorIsNotPrioritized covers a custom address
@@ -266,10 +292,16 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateSkipsAllocatedIPs() {
 		c.Require().NoError(err)
 		c.Require().Equal("10.13.1.45", ip.String())
 
-		// the cursor moved past the run.
-		ip, err = orch.AllocateExtclientIP(c.ctx, network, uuid.NewString())
+		// The forward cursor moved past the run.
+		ip, err = orch.AllocateNodeIP(c.ctx, network, uuid.NewString())
 		c.Require().NoError(err)
 		c.Require().Equal("10.13.1.46", ip.String())
+
+		// Reverse allocation also skips more than one window of occupied IPs.
+		c.allocateIPRun(network, "10.13.2.211", 300)
+		ip, err = orch.AllocateExtclientIP(c.ctx, network, uuid.NewString())
+		c.Require().NoError(err)
+		c.Require().Equal("10.13.2.210", ip.String())
 	})
 
 	c.Run("Gaps", func() {
@@ -459,4 +491,8 @@ func (c *CENodeOrchestratorTestSuite) TestAllocateIPConcurrently() {
 	wg.Wait()
 
 	c.Require().Len(ips, allocations)
+	for i := 0; i < allocations/2; i++ {
+		c.Require().Contains(ips, fmt.Sprintf("10.40.0.%d", i+1))
+		c.Require().Contains(ips, fmt.Sprintf("10.40.0.%d", 254-i))
+	}
 }

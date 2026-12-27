@@ -119,13 +119,23 @@ func (a *IPAllocation) Get(ctx context.Context) error {
 // attached address (must be skipped) apart from an orphaned one (can be
 // reclaimed directly instead of inserted as new).
 func (a *IPAllocation) ListAllocationsBetween(ctx context.Context, from, to netip.Addr, limit int) ([]IPAllocation, error) {
+	return a.listAllocationsBetween(ctx, from, to, limit, false)
+}
+
+// ListAllocationsDescending returns the highest allocations first, including
+// orphaned rows that can be reattached instead of inserted.
+func (a *IPAllocation) ListAllocationsDescending(ctx context.Context, from, to netip.Addr, limit int) ([]IPAllocation, error) {
+	return a.listAllocationsBetween(ctx, from, to, limit, true)
+}
+
+func (a *IPAllocation) listAllocationsBetween(ctx context.Context, from, to netip.Addr, limit int, descending bool) ([]IPAllocation, error) {
 	var allocations []IPAllocation
 	err := db.FromContext(ctx).
 		Where(
 			"tenant_id = ? AND network_id = ? AND family = ? AND address BETWEEN ? AND ?",
 			a.TenantID, a.NetworkID, a.Family, from.AsSlice(), to.AsSlice(),
 		).
-		Order("address ASC").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "address"}, Desc: descending}).
 		Limit(limit).
 		Find(&allocations).
 		Error
