@@ -1,0 +1,4 @@
+FROM gravitl/netmaker@sha256:06cdd6585b414b88399bd18a644eccdadb652642cf269c0b1aa7a2ec584e93d0
+COPY --chmod=755 netmaker /root/netmaker
+COPY LICENSE.md /usr/share/licenses/netmaker/LICENSE.md
+LABEL local.netmaker.patch="ce-acl-direction-v1.8.5" local.netmaker.source="33388992fa752bb52addff9eaeb6b9b846c191a9"

@@ -1764,6 +1764,13 @@ func getFwRulesForNodeAndPeerOnGw(node, peer models.Node, allowedPolicies []mode
 var CleanupGwsMigration = func(ctx context.Context) {}
 
 var CheckIfAnyPolicyisUniDirectional = func(targetNode models.Node, acls []models.Acl) bool {
+	// A one-way policy must be evaluated at both ends and at transit gateways.
+	for _, acl := range acls {
+		if acl.Enabled && acl.RuleType == schema.DevicePolicy && acl.IsNetworkAccess() &&
+			acl.NetworkID.String() == targetNode.Network && acl.AllowedDirection == schema.TrafficDirectionUni {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1848,6 +1855,9 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 		targetNodeTags = make(map[models.TagID]struct{})
 	}
 	targetNodeTags[models.TagID(targetnode.ID.String())] = struct{}{}
+	if targetnode.IsGw || targetnode.IsIngressGateway {
+		targetNodeTags[models.TagID(fmt.Sprintf("%s.%s", targetnode.Network, models.GwTagName))] = struct{}{}
+	}
 	targetNodeTags["*"] = struct{}{}
 	for _, acl := range acls {
 		if !acl.Enabled {
@@ -3818,11 +3828,10 @@ var IsAclPolicyValid = func(ctx context.Context, acl models.Acl) (err error) {
 		return err
 	}
 
-	// Device/resource policies on CE must be bidirectional. User policies are
-	// always unidirectional (users → resources).
+	// Keep the direction of network device policies independent of the service type.
 	if acl.RuleType == schema.DevicePolicy && acl.IsNetworkAccess() &&
-		acl.AllowedDirection == schema.TrafficDirectionUni {
-		return errors.New("uni traffic flow not allowed on CE")
+		acl.AllowedDirection != schema.TrafficDirectionUni && acl.AllowedDirection != schema.TrafficDirectionBi {
+		return errors.New("invalid allowed traffic direction")
 	}
 	if err := validateCENetworkAclProtoAndPorts(acl); err != nil {
 		return err
@@ -4072,14 +4081,7 @@ func MigrateAclPolicies(ctx context.Context) {
 			acl.Port = []string{}
 			UpsertAcl(ctx, acl)
 		}
-		if !servercfg.IsPro {
-			// Keep user policies unidirectional; only force device policies to bi on CE.
-			if acl.RuleType == schema.DevicePolicy && acl.IsNetworkAccess() &&
-				acl.AllowedDirection == schema.TrafficDirectionUni {
-				acl.AllowedDirection = schema.TrafficDirectionBi
-				UpsertAcl(ctx, acl)
-			}
-		}
+		// Preserve the saved direction of device policies on every migration.
 	}
 
 }
@@ -4119,7 +4121,7 @@ func IsNodeAllowedToCommunicateWithAllRsrcs(ctx context.Context, node models.Nod
 	nodeTags["*"] = struct{}{}
 	nodeTags[models.TagID(nodeId)] = struct{}{}
 	if !servercfg.IsPro && node.IsGw {
-		node.Tags[models.TagID(fmt.Sprintf("%s.%s", node.Network, models.GwTagName))] = struct{}{}
+		nodeTags[models.TagID(fmt.Sprintf("%s.%s", node.Network, models.GwTagName))] = struct{}{}
 	}
 	// list device policies
 	policies := ListNetworkAccessDevicePolicies(ctx, schema.NetworkID(node.Network))

@@ -1,0 +1,3 @@
+FROM gravitl/netmaker-ui@sha256:dafdd6741ff017eeeb4a8bb76685ebc0a0af9cde600e198801b1cb38d1a17f3c
+COPY DeleteACLModal-*.js /usr/share/nginx/html/assets/
+LABEL local.netmaker.patch="ce-acl-direction-v1.8.5"
