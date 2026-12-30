@@ -482,6 +482,23 @@ func IsEgressRoutingPolicyAllowedForNodes(policy models.Acl, node, peer models.N
 
 const egressSiteACLReverseSuffix = "-reverse"
 
+// addReverseEgressAclRule adds the companion of a Bi egress rule: the egress
+// ranges may open connections to the rule's sources. Netclient pairs IPList x Dst
+// and does not expand Bi itself. A default route is never a source, since it
+// would let any address in, so internet egress has no reverse direction.
+func addReverseEgressAclRule(rules map[string]models.AclRule, rule models.AclRule) {
+	if rule.Direction != schema.TrafficDirectionBi {
+		return
+	}
+	reverse := rule
+	reverse.ID = rule.ID + egressSiteACLReverseSuffix
+	reverse.IPList, reverse.Dst = withoutDefaultRoutes(rule.Dst), slices.Clone(rule.IPList)
+	reverse.IP6List, reverse.Dst6 = withoutDefaultRoutes(rule.Dst6), slices.Clone(rule.IP6List)
+	if reverse, ok := pruneAclRuleFamilies(reverse); ok {
+		rules[reverse.ID] = reverse
+	}
+}
+
 // crossSiteEgressIPNetPairs yields (src,dst) pairs with distinct CIDR strings so downstream
 // firewall generation does not expand reflexive allows (e.g. 10.110.0.0/20 -> 10.110.0.0/20)
 // when multiple egress LANs are merged into one policy.
@@ -875,6 +892,69 @@ func appendParsedCIDRToFamilies(cidrStr string, v4, v6 *[]net.IPNet) {
 	}
 }
 
+// aclInDstAllowed reports whether an egress range may be used in NETMAKER-ACL-IN
+// on node. That chain filters the node's own INPUT and mesh-to-mesh forwarding, so
+// a default route, or any range overlapping the mesh or the node's overlay
+// address, would open peers instead of the egress. Internet traffic leaves
+// through NETMAKER-ACL-FWD and never needs it here.
+// It is for egress ranges only: overlay endpoints are inside the mesh by nature.
+func aclInDstAllowed(node models.Node, cidr net.IPNet) bool {
+	if cidr.IP == nil || isDefaultRouteIPNet(cidr) {
+		return false
+	}
+	for _, mesh := range []net.IPNet{node.NetworkRange, node.NetworkRange6} {
+		if mesh.IP != nil && (mesh.Contains(cidr.IP) || cidr.Contains(mesh.IP)) {
+			return false
+		}
+	}
+	for _, ip := range []net.IP{node.Address.IP, node.Address6.IP} {
+		if ip != nil && cidr.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterAclInDsts(node models.Node, cidrs []net.IPNet) []net.IPNet {
+	var out []net.IPNet
+	for _, cidr := range cidrs {
+		if aclInDstAllowed(node, cidr) {
+			out = append(out, cidr)
+		}
+	}
+	return out
+}
+
+// egressRuleForAclIn narrows a forward-chain egress rule to what may also be
+// installed in NETMAKER-ACL-IN. Only the side holding the egress ranges is
+// checked: destinations, or sources in the "-reverse" companion of a Bi policy.
+// The other side holds overlay endpoints, as do both sides of the auto-relay rules.
+func egressRuleForAclIn(node models.Node, rule models.AclRule) (models.AclRule, bool) {
+	baseID, reverse := strings.CutSuffix(rule.ID, egressSiteACLReverseSuffix)
+	switch {
+	case strings.HasSuffix(baseID, autoRelayPeerAclSuffix):
+	case reverse:
+		rule.IPList, rule.IP6List = filterAclInDsts(node, rule.IPList), filterAclInDsts(node, rule.IP6List)
+	default:
+		rule.Dst, rule.Dst6 = filterAclInDsts(node, rule.Dst), filterAclInDsts(node, rule.Dst6)
+	}
+	return pruneAclRuleFamilies(rule)
+}
+
+// pruneAclRuleFamilies clears an address family that lacks either side. Netclient
+// omits "-d" for an empty destination list, so sources left without one would be
+// allowed everywhere. It returns false when nothing is left. Only a policy that
+// grants all resources may skip this and keep an empty destination on purpose.
+func pruneAclRuleFamilies(rule models.AclRule) (models.AclRule, bool) {
+	if len(rule.IPList) == 0 || len(rule.Dst) == 0 {
+		rule.IPList, rule.Dst = nil, nil
+	}
+	if len(rule.IP6List) == 0 || len(rule.Dst6) == 0 {
+		rule.IP6List, rule.Dst6 = nil, nil
+	}
+	return rule, len(rule.IPList) > 0 || len(rule.IP6List) > 0
+}
+
 func meshNetsForEgressRouters(egresses []schema.Egress, excludeNodeID string) (ip4 []net.IPNet, ip6 []net.IPNet) {
 	seen := make(map[string]struct{})
 	for _, eg := range egresses {
@@ -1003,8 +1083,8 @@ func GetFwRulesOnIngressGateway(ctx context.Context, node models.Node) (rules []
 	// extclient + egress, which is what netclient needs on the forward chain so
 	// EC -> remote_egress traffic isn't dropped at this gateway.
 	rules = append(rules, getExtClientEgressFwRulesOnIngressGw(ctx, node)...)
-	// Same idea, but for relayed mesh devices: the blanket NetworkRange <-> relayed
-	// rule below covers in-mesh traffic; it does not cover traffic from a relayed
+	// Same idea, but for relayed mesh devices: the overlay pairs below cover
+	// in-mesh traffic; they do not cover traffic from a relayed
 	// device to an external egress range (LAN CIDR / VirtualRange / domain CIDRs),
 	// so those packets would otherwise be dropped on the relay's forward chain.
 	rules = append(rules, getDeviceEgressFwRulesOnIngressGw(ctx, node)...)
@@ -1012,17 +1092,96 @@ func GetFwRulesOnIngressGateway(ctx context.Context, node models.Node) (rules []
 	// auto-relayed) by this gateway, advertise ACL-allowed mesh → those ranges.
 	rules = append(rules, getRelayedEgressFwRulesOnGw(ctx, node, relayedEgresses)...)
 
-	for _, relayedNode := range forwarded {
-		if IsUserOwnedDevice(&relayedNode) {
-			continue
+	return append(rules, forwardedPeerPolicyFwRules(nodes, forwarded, prepared)...)
+}
+
+// forwardedPeerPolicyFwRules allows hairpinned traffic between the peers this
+// gateway relays (or auto-relays) and the rest of the mesh, one rule per overlay
+// pair a device policy grants. The routing node of a destination egress is not a
+// destination itself. User devices and user clients get their rules from user
+// policies.
+func forwardedPeerPolicyFwRules(nodes, forwarded []models.Node, policies []preparedDevicePolicy) (rules []models.FwRule) {
+	type endpoint struct {
+		id       string
+		keys     []string
+		ip4, ip6 net.IPNet
+	}
+	endpoints := func(in []models.Node) (out []endpoint) {
+		for _, n := range in {
+			if n.IsUserNode || IsUserOwnedDevice(&n) || (n.IsStatic && !n.StaticNode.Enabled) {
+				continue
+			}
+			if n.IsStatic {
+				n = models.ConvertToStaticNode(n.StaticNode)
+			}
+			e := endpoint{id: policyNodeKey(n), keys: nodePolicyKeys(n)}
+			if n.Address.IP != nil {
+				e.ip4 = n.AddressIPNet4()
+			}
+			if n.Address6.IP != nil {
+				e.ip6 = n.AddressIPNet6()
+			}
+			out = append(out, e)
 		}
-		rules = append(rules, meshToPeerOverlayFwRules(node, relayedNode)...)
+		return
+	}
+	peers := endpoints(forwarded)
+	if len(peers) == 0 {
+		return
+	}
+	others := endpoints(nodes)
+	seen := make(map[string]struct{})
+	for _, policy := range policies {
+		isSrc := func(e endpoint) bool {
+			return policySideMatch(e.keys, policy.src, policy.srcAll) || policySideMatch(e.keys, policy.srcEgressHosts, false)
+		}
+		isDst := func(e endpoint) bool { return policySideMatch(e.keys, policy.dst, policy.dstAll) }
+		allow := func(src, dst endpoint) {
+			key := policy.acl.ID + "|" + src.id + ">" + dst.id
+			if _, ok := seen[key]; ok {
+				return
+			}
+			seen[key] = struct{}{}
+			for _, pair := range [][2]net.IPNet{{src.ip4, dst.ip4}, {src.ip6, dst.ip6}} {
+				if pair[0].IP == nil || pair[1].IP == nil {
+					continue
+				}
+				rules = append(rules, models.FwRule{
+					SrcIP:           pair[0],
+					DstIP:           pair[1],
+					AllowedProtocol: policy.acl.Proto,
+					AllowedPorts:    policy.acl.Port,
+					Allow:           true,
+				})
+			}
+		}
+		bi := policy.acl.AllowedDirection == schema.TrafficDirectionBi
+		for _, peer := range peers {
+			peerIsSrc, peerIsDst := isSrc(peer), isDst(peer)
+			if !peerIsSrc && !peerIsDst {
+				continue
+			}
+			for _, other := range others {
+				if other.id == peer.id {
+					continue
+				}
+				toPeer := peerIsDst && isSrc(other)
+				fromPeer := peerIsSrc && isDst(other)
+				if toPeer || (bi && fromPeer) {
+					allow(other, peer)
+				}
+				if fromPeer || (bi && toPeer) {
+					allow(peer, other)
+				}
+			}
+		}
 	}
 	return
 }
 
 // meshToPeerOverlayFwRules emits bidirectional NetworkRange ↔ peer overlay allows
-// used on ingress/relay/auto-relay gateways for hairpinned mesh traffic.
+// used on ingress/relay/auto-relay gateways for hairpinned mesh traffic when the
+// default device policy grants all resources.
 func meshToPeerOverlayFwRules(node, peer models.Node) (rules []models.FwRule) {
 	if peer.Address.IP != nil && node.NetworkRange.IP != nil {
 		rules = append(rules, models.FwRule{
@@ -1065,6 +1224,14 @@ type preparedDevicePolicy struct {
 	dst    map[string]struct{}
 	srcAll bool
 	dstAll bool
+	// dstEgressHosts are the routing nodes of the egresses in dst. A source must
+	// peer with them to reach the egress, but the policy does not grant access to
+	// the nodes themselves. Use it for WireGuard reachability, never for firewall
+	// rules on the node's overlay address.
+	dstEgressHosts map[string]struct{}
+	// srcEgressHosts are the routing nodes of the egresses in src. Traffic from an
+	// egress is masqueraded behind them, so they are sources of the policy.
+	srcEgressHosts map[string]struct{}
 }
 
 func prepareDevicePolicies(ctx context.Context, policies []models.Acl) []preparedDevicePolicy {
@@ -1075,24 +1242,31 @@ func prepareDevicePolicies(ctx context.Context, policies []models.Acl) []prepare
 		}
 		src := ConvAclTagToValueMap(policy.Src)
 		dst := ConvAclTagToValueMap(policy.Dst)
-		for _, dstI := range policy.Dst {
-			if dstI.ID != schema.EgressID {
-				continue
-			}
-			e := schema.Egress{ID: dstI.Value}
-			if err := e.Get(ctx); err == nil && e.Status {
-				for nodeID := range e.Nodes {
-					dst[nodeID] = struct{}{}
-				}
-			}
-		}
 		_, srcAll := src["*"]
 		_, dstAll := dst["*"]
 		prepared = append(prepared, preparedDevicePolicy{
 			acl: policy, src: src, dst: dst, srcAll: srcAll, dstAll: dstAll,
+			dstEgressHosts: egressHosts(ctx, policy.Dst), srcEgressHosts: egressHosts(ctx, policy.Src),
 		})
 	}
 	return prepared
+}
+
+// egressHosts returns the routing nodes of the enabled egresses among tags.
+func egressHosts(ctx context.Context, tags []models.AclPolicyTag) map[string]struct{} {
+	hosts := make(map[string]struct{})
+	for _, tag := range tags {
+		if tag.ID != schema.EgressID {
+			continue
+		}
+		e := schema.Egress{ID: tag.Value}
+		if err := e.Get(ctx); err == nil && e.Status {
+			for nodeID := range e.Nodes {
+				hosts[nodeID] = struct{}{}
+			}
+		}
+	}
+	return hosts
 }
 
 func devicePoliciesAllowAll(policies []preparedDevicePolicy) bool {
@@ -1198,16 +1372,40 @@ func appendStaticPeerFwRules(gw models.Node, nodes []models.Node, policies []pre
 	}
 	seen := make(map[string]struct{})
 	for _, policy := range policies {
-		var srcs, dsts []indexed
+		var srcs, dsts, egressHosts []indexed
 		for _, n := range indexedNodes {
 			if policySideMatch(n.keys, policy.src, policy.srcAll) {
 				srcs = append(srcs, n)
 			}
 			if policySideMatch(n.keys, policy.dst, policy.dstAll) {
 				dsts = append(dsts, n)
+			} else if policySideMatch(n.keys, policy.dstEgressHosts, false) {
+				egressHosts = append(egressHosts, n)
 			}
 		}
+		// The routing node of a destination egress only qualifies a source for the
+		// egress ranges. Its overlay address needs a policy that names it.
+		rangePeers := slices.Concat(dsts, egressHosts)
 		for _, src := range srcs {
+			for _, dst := range rangePeers {
+				staticNode, peer, ok := staticSide(src.node, dst.node)
+				if !ok || !ingressStaticPair(gw, staticNode, peer) {
+					continue
+				}
+				if _, ok := skipClients[staticNode.StaticNode.ClientID]; ok {
+					continue
+				}
+				srcNode := src.node
+				if src.node.IsStatic {
+					srcNode = models.ConvertToStaticNode(src.node.StaticNode)
+				}
+				for _, rule := range getEgressFwRulesForPolicySrc(srcNode, []models.Acl{policy.acl}) {
+					if aclInDstAllowed(gw, rule.DstIP) {
+						rules = append(rules, rule)
+					}
+				}
+				break
+			}
 			for _, dst := range dsts {
 				staticNode, peer, ok := staticSide(src.node, dst.node)
 				if !ok || !ingressStaticPair(gw, staticNode, peer) {
@@ -1266,7 +1464,8 @@ func extclientAllowed(policies []preparedDevicePolicy, ec models.ExtClient, peer
 		if IsEgressRoutingPolicyAllowedForNodes(policy.acl, static, peer) {
 			return true
 		}
-		if policySideMatch(srcKeys, policy.src, policy.srcAll) && policySideMatch(dstKeys, policy.dst, policy.dstAll) {
+		if policySideMatch(srcKeys, policy.src, policy.srcAll) &&
+			(policySideMatch(dstKeys, policy.dst, policy.dstAll) || policySideMatch(dstKeys, policy.dstEgressHosts, false)) {
 			return true
 		}
 		if policy.acl.AllowedDirection == schema.TrafficDirectionBi &&
@@ -1483,6 +1682,9 @@ func appendExtClientBlanketFwRules(rules []models.FwRule, gw, nodeI models.Node)
 	return rules
 }
 
+// getFwRulesForNodeAndPeerOnGw emits the overlay and ExtraAllowedIPs rules for a
+// pair the policies name directly. Egress ranges come from
+// getEgressFwRulesForPolicySrc.
 func getFwRulesForNodeAndPeerOnGw(node, peer models.Node, allowedPolicies []models.Acl) (rules []models.FwRule) {
 
 	for _, policy := range allowedPolicies {
@@ -1606,15 +1808,23 @@ func getFwRulesForNodeAndPeerOnGw(node, peer models.Node, allowedPolicies []mode
 			}
 
 		}
+	}
 
-		// add egress range rules
+	return
+}
+
+// getEgressFwRulesForPolicySrc emits node -> egress range rules for the egresses in
+// each policy's dst. Internet egress is left out: its routing node forwards that
+// traffic through NETMAKER-ACL-FWD.
+func getEgressFwRulesForPolicySrc(node models.Node, allowedPolicies []models.Acl) (rules []models.FwRule) {
+	for _, policy := range allowedPolicies {
 		selectedIP4, selectedIP6 := getSelectedEgressIPNets(policy.Dst)
 		for _, dstI := range policy.Dst {
 			if dstI.ID == schema.EgressID {
 
 				e := schema.Egress{ID: dstI.Value}
 				err := e.Get(db.WithContext(context.TODO()))
-				if err != nil {
+				if err != nil || !e.Status || IsEgressInternetGateway(e) {
 					continue
 				}
 				nodeOwnsEgress := false
@@ -1813,12 +2023,8 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 				AppendEgressPolicyRange(eI, eI.Range, &egressRanges4, &egressRanges6)
 			}
 		}
-		if len(egressRanges4) > 0 {
-			aclRule.Dst = append(aclRule.Dst, egressRanges4...)
-		}
-		if len(egressRanges6) > 0 {
-			aclRule.Dst6 = append(aclRule.Dst6, egressRanges6...)
-		}
+		aclRule.Dst = append(aclRule.Dst, filterAclInDsts(targetnode, egressRanges4)...)
+		aclRule.Dst6 = append(aclRule.Dst6, filterAclInDsts(targetnode, egressRanges6)...)
 		// Auto-relay: hairpinned peer overlays must also be allowed on ACL-IN.
 		for _, peer := range nodesAutoRelayedVia(ctx, targetnode, networkNodes) {
 			if IsUserOwnedDevice(&peer) {
@@ -1890,6 +2096,9 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 		}
 		egressRanges4 := []net.IPNet{}
 		egressRanges6 := []net.IPNet{}
+		// Ranges of the egresses in dst that this node routes. They get their own
+		// rule below: routing an egress does not make the node a destination.
+		var ownedRanges4, ownedRanges6 []net.IPNet
 		selectedIP4, selectedIP6 := getSelectedEgressIPNets(acl.Dst)
 		for _, dst := range acl.Dst {
 			if dst.Value == "*" {
@@ -1942,25 +2151,24 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 					nodeOwnsEgress := false
 					if _, ok := e.Nodes[targetnode.ID.String()]; ok {
 						nodeOwnsEgress = true
-						dstTags[targetnode.ID.String()] = struct{}{}
 					}
 					if nodeOwnsEgress {
 						if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-							egressRanges4 = append(egressRanges4, selectedIP4...)
-							egressRanges6 = append(egressRanges6, selectedIP6...)
+							ownedRanges4 = append(ownedRanges4, selectedIP4...)
+							ownedRanges6 = append(ownedRanges6, selectedIP6...)
 						} else if servercfg.IsPro && IsDomainBasedEgress(e) && HasEgressDomainAns(e) {
 							for _, domainAnsI := range AllDomainAnsFromEgress(e) {
 								ip, cidr, err := net.ParseCIDR(domainAnsI)
 								if err == nil {
 									if ip.To4() != nil {
-										egressRanges4 = append(egressRanges4, *cidr)
+										ownedRanges4 = append(ownedRanges4, *cidr)
 									} else {
-										egressRanges6 = append(egressRanges6, *cidr)
+										ownedRanges6 = append(ownedRanges6, *cidr)
 									}
 								}
 							}
 						} else {
-							AppendEgressPolicyRange(e, e.Range, &egressRanges4, &egressRanges6)
+							AppendEgressPolicyRange(e, e.Range, &ownedRanges4, &ownedRanges6)
 						}
 					} else if e.VirtualRange != "" {
 						// Use virtual range if target node doesn't own the egress
@@ -1989,12 +2197,8 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 			Dst:             []net.IPNet{targetnode.AddressIPNet4()},
 			Dst6:            []net.IPNet{targetnode.AddressIPNet6()},
 		}
-		if len(egressRanges4) > 0 {
-			aclRule.Dst = append(aclRule.Dst, egressRanges4...)
-		}
-		if len(egressRanges6) > 0 {
-			aclRule.Dst6 = append(aclRule.Dst6, egressRanges6...)
-		}
+		aclRule.Dst = append(aclRule.Dst, filterAclInDsts(targetnode, egressRanges4)...)
+		aclRule.Dst6 = append(aclRule.Dst6, filterAclInDsts(targetnode, egressRanges6)...)
 		for nodeTag := range targetNodeTags {
 			if acl.AllowedDirection == schema.TrafficDirectionBi {
 				var existsInSrcTag bool
@@ -2127,6 +2331,12 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 			aclRule.IP6List = UniqueIPNetList(aclRule.IP6List)
 			rules[acl.ID] = aclRule
 		}
+		if egressRule, ok := ownedEgressAclInRule(targetnode, acl, srcTags, taggedNodes, ownedRanges4, ownedRanges6); ok {
+			if _, exists := rules[acl.ID]; exists {
+				egressRule.ID = acl.ID + ownedEgressAclInSuffix
+			}
+			rules[egressRule.ID] = egressRule
+		}
 	}
 	// Auto-relay GWs hairpin ACL-allowed traffic between peers that removed each
 	// other as direct WG peers. Also emit ACL-IN rules with Dst = auto-relayed
@@ -2135,6 +2345,43 @@ func GetAclRulesForNode(ctx context.Context, g *PeerGraph, targetnodeI *models.N
 		rules[aclID] = aclRule
 	}
 	return rules
+}
+
+const ownedEgressAclInSuffix = "#owned-eg-in"
+
+// ownedEgressAclInRule allows a policy's sources to the specific ranges of an egress
+// that targetnode routes. Netclient still checks NETMAKER-ACL-IN for these when the
+// address is one of the host's own LAN addresses (INPUT) or the range sits on a
+// Docker bridge (DOCKER-USER jumps to it). The node's overlay address and internet
+// egress are never included.
+func ownedEgressAclInRule(targetnode models.Node, acl models.Acl, srcTags map[string]struct{},
+	taggedNodes map[models.TagID][]models.Node, dst4, dst6 []net.IPNet) (models.AclRule, bool) {
+	rule := models.AclRule{
+		ID:              acl.ID,
+		AllowedProtocol: acl.Proto,
+		AllowedPorts:    acl.Port,
+		Direction:       acl.AllowedDirection,
+		Allowed:         true,
+		Dst:             UniqueIPNetList(filterAclInDsts(targetnode, dst4)),
+		Dst6:            UniqueIPNetList(filterAclInDsts(targetnode, dst6)),
+	}
+	if len(rule.Dst) == 0 && len(rule.Dst6) == 0 {
+		return rule, false
+	}
+	for src := range srcTags {
+		var nodes []models.Node
+		for _, node := range taggedNodes[models.TagID(src)] {
+			// Extclients attached here are covered by GetFwRulesOnIngressGateway.
+			if node.IsStatic && node.StaticNode.IngressGatewayID == targetnode.ID.String() {
+				continue
+			}
+			nodes = append(nodes, node)
+		}
+		appendNodeIPsToAclRule(&rule, nodes, targetnode.ID.String())
+	}
+	rule.IPList = UniqueIPNetList(rule.IPList)
+	rule.IP6List = UniqueIPNetList(rule.IP6List)
+	return pruneAclRuleFamilies(rule)
 }
 
 // GetEgressDefaultAllowAllFwRule returns one bidirectional allow from the node's VPN (mesh) CIDR(s)
@@ -2498,26 +2745,7 @@ func GetEgressRulesForNode(ctx context.Context, targetnode models.Node) (rules m
 			aclRule.Dst = UniqueIPNetList(aclRule.Dst)
 			aclRule.Dst6 = UniqueIPNetList(aclRule.Dst6)
 			rules[acl.ID] = aclRule
-
-			// Bi-directional device->egress policies need an explicit reverse rule
-			// (egress IPs/range -> src devices) emitted as a separate AclRule, because the
-			// downstream firewall generator pairs IPList x Dst rather than expanding the
-			// Bi direction into both legs.
-			if acl.AllowedDirection == schema.TrafficDirectionBi &&
-				(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-				revID := acl.ID + egressSiteACLReverseSuffix
-				rules[revID] = models.AclRule{
-					ID:              revID,
-					AllowedProtocol: acl.Proto,
-					AllowedPorts:    acl.Port,
-					Direction:       acl.AllowedDirection,
-					Allowed:         true,
-					IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-					IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-					Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-					Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-				}
-			}
+			addReverseEgressAclRule(rules, aclRule)
 		}
 
 	}
@@ -2537,8 +2765,20 @@ func GetEgressRulesForNode(ctx context.Context, targetnode models.Node) (rules m
 	for aclID, aclRule := range getEgressAclRulesForTargetNode(ctx, targetnode) {
 		rules[aclID] = aclRule
 	}
+	pruneAclRules(rules)
 
 	return
+}
+
+func pruneAclRules(rules map[string]models.AclRule) {
+	for id, rule := range rules {
+		rule, ok := pruneAclRuleFamilies(rule)
+		if !ok {
+			delete(rules, id)
+			continue
+		}
+		rules[id] = rule
+	}
 }
 
 // appendExtClientRemoteEgressFwdRules emits forward-chain rules for extclients attached
@@ -2595,6 +2835,11 @@ func appendExtClientRemoteEgressFwdRules(
 			if _, ok := dstTags[egID]; !ok && !dstAll {
 				continue
 			}
+			// This chain guards the exit from targetnode itself. Access to another
+			// node's internet egress must not let the client exit here.
+			if IsEgressInternetGateway(egI) {
+				continue
+			}
 			if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
 				dst4 = append(dst4, selectedIP4...)
 				dst6 = append(dst6, selectedIP6...)
@@ -2622,6 +2867,7 @@ func appendExtClientRemoteEgressFwdRules(
 			}
 			AppendEgressPolicyRange(egI, egressRange, &dst4, &dst6)
 		}
+		dst4, dst6 = filterAclInDsts(targetnode, dst4), filterAclInDsts(targetnode, dst6)
 		if len(dst4) == 0 && len(dst6) == 0 {
 			continue
 		}
@@ -2655,22 +2901,7 @@ func appendExtClientRemoteEgressFwdRules(
 			Dst6:            UniqueIPNetList(dst6),
 		}
 		out[ruleID] = aclRule
-
-		if acl.AllowedDirection == schema.TrafficDirectionBi &&
-			(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-			revID := ruleID + egressSiteACLReverseSuffix
-			out[revID] = models.AclRule{
-				ID:              revID,
-				AllowedProtocol: acl.Proto,
-				AllowedPorts:    acl.Port,
-				Direction:       acl.AllowedDirection,
-				Allowed:         true,
-				IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-				IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-				Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-				Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-			}
-		}
+		addReverseEgressAclRule(out, aclRule)
 	}
 
 	return out
@@ -2743,22 +2974,7 @@ func appendDeviceRemoteEgressFwdRules(
 			Dst6:            UniqueIPNetList(dst6),
 		}
 		out[ruleID] = aclRule
-
-		if acl.AllowedDirection == schema.TrafficDirectionBi &&
-			(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-			revID := ruleID + egressSiteACLReverseSuffix
-			out[revID] = models.AclRule{
-				ID:              revID,
-				AllowedProtocol: acl.Proto,
-				AllowedPorts:    acl.Port,
-				Direction:       acl.AllowedDirection,
-				Allowed:         true,
-				IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-				IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-				Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-				Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-			}
-		}
+		addReverseEgressAclRule(out, aclRule)
 	}
 
 	return out
@@ -2950,21 +3166,7 @@ func appendRelayedEgressFwdRules(
 			Dst6:            UniqueIPNetList(dst6),
 		}
 		out[ruleID] = aclRule
-		if acl.AllowedDirection == schema.TrafficDirectionBi &&
-			(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-			revID := ruleID + egressSiteACLReverseSuffix
-			out[revID] = models.AclRule{
-				ID:              revID,
-				AllowedProtocol: acl.Proto,
-				AllowedPorts:    acl.Port,
-				Direction:       acl.AllowedDirection,
-				Allowed:         true,
-				IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-				IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-				Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-				Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-			}
-		}
+		addReverseEgressAclRule(out, aclRule)
 	}
 	return out
 }
@@ -3031,21 +3233,7 @@ func appendAutoRelayPeerAclRules(
 			Dst6:            UniqueIPNetList(dst6),
 		}
 		out[ruleID] = aclRule
-		if acl.AllowedDirection == schema.TrafficDirectionBi &&
-			(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-			revID := ruleID + egressSiteACLReverseSuffix
-			out[revID] = models.AclRule{
-				ID:              revID,
-				AllowedProtocol: acl.Proto,
-				AllowedPorts:    acl.Port,
-				Direction:       acl.AllowedDirection,
-				Allowed:         true,
-				IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-				IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-				Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-				Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-			}
-		}
+		addReverseEgressAclRule(out, aclRule)
 	}
 	return out
 }
@@ -3088,6 +3276,9 @@ func getDefaultRelayedEgressFwRulesOnGw(ctx context.Context, node models.Node, r
 	}
 	var dst4, dst6 []net.IPNet
 	for _, egI := range relayedEgresses {
+		if IsEgressInternetGateway(egI) {
+			continue
+		}
 		egressRange := egI.Range
 		if egI.VirtualRange != "" {
 			egressRange = egI.VirtualRange
@@ -3100,8 +3291,8 @@ func getDefaultRelayedEgressFwRulesOnGw(ctx context.Context, node models.Node, r
 		}
 		AppendEgressPolicyRange(egI, egressRange, &dst4, &dst6)
 	}
-	dst4 = UniqueIPNetList(dst4)
-	dst6 = UniqueIPNetList(dst6)
+	dst4 = UniqueIPNetList(filterAclInDsts(node, dst4))
+	dst6 = UniqueIPNetList(filterAclInDsts(node, dst6))
 	if len(dst4) == 0 && len(dst6) == 0 {
 		return
 	}
@@ -3301,6 +3492,7 @@ func RelayedEgressFwdAclRulesForNode(ctx context.Context, node models.Node, netw
 	for id, rule := range appendAutoRelayPeerAclRules(ctx, node, acls, taggedNodes, networkNodes) {
 		out[id] = rule
 	}
+	pruneAclRules(out)
 	return out
 }
 
@@ -3325,6 +3517,11 @@ var NodesAutoRelayedViaGateway = func(ctx context.Context, gw models.Node, netwo
 // is e.Nodes or a matching e.Tags entry. Selected
 // egress IPs (NetmakerIPAclID entries in acl.Dst) take precedence over the
 // egress range, and domain answers take precedence over Range when configured.
+//
+// Internet egress and ranges that cover the mesh are left out. Callers build
+// NETMAKER-ACL-IN rules, where a default route would open every peer, or forward
+// rules for egresses hosted elsewhere, where it would open this node's own exit.
+// The routing node allows internet egress in GetEgressRulesForNode.
 func computeEgressDstsForAcl(
 	node *models.Node,
 	acl models.Acl,
@@ -3335,6 +3532,9 @@ func computeEgressDstsForAcl(
 	selectedIP4, selectedIP6 := getSelectedEgressIPNets(acl.Dst)
 	for egID, egI := range egByID {
 		if _, ok := dstTags[egID]; !ok && !dstAll {
+			continue
+		}
+		if IsEgressInternetGateway(egI) {
 			continue
 		}
 		if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
@@ -3363,7 +3563,7 @@ func computeEgressDstsForAcl(
 		}
 		AppendEgressPolicyRange(egI, egressRange, &dst4, &dst6)
 	}
-	return
+	return filterAclInDsts(*node, dst4), filterAclInDsts(*node, dst6)
 }
 
 // emitEgressFwRulesForSrc emits FwRule entries for a single src address pair
@@ -3502,36 +3702,60 @@ func nodeMatchesAclTagSet(n models.Node, tags map[string]struct{}, matchAll bool
 	return false
 }
 
+// GetAclRuleForInetGw returns the forward rules for internet traffic leaving through
+// targetnode: one per device policy that grants all resources or an internet egress
+// the node routes, with only that policy's sources. Being an internet gateway does
+// not by itself let anyone exit. User devices get internet egress from their own
+// user-policy rules.
 func GetAclRuleForInetGw(targetnode models.Node) (rules map[string]models.AclRule) {
 	rules = make(map[string]models.AclRule)
 	ctx := scope.WithContext(db.WithContext(context.TODO()), scope.TenantScope, targetnode.TenantID)
-	if targetnode.IsInternetGateway || NodeIsInternetEgressRouter(ctx, targetnode.ID.String(), targetnode.Network) {
-		aclRule := models.AclRule{
-			ID:              fmt.Sprintf("%s-inet-gw-internal-rule", targetnode.ID.String()),
-			AllowedProtocol: schema.ALL,
-			AllowedPorts:    []string{},
-			Direction:       schema.TrafficDirectionBi,
+	routed := make(map[string]struct{})
+	egs, _ := getEgressByNetwork(targetnode.Network)
+	for _, e := range egs {
+		if e.Status && IsEgressInternetGateway(e) && nodeRoutesEgress(&targetnode, &e) {
+			routed[e.ID] = struct{}{}
+		}
+	}
+	if !targetnode.IsInternetGateway && len(routed) == 0 {
+		return
+	}
+	taggedNodes := GetTagMapWithNodesByNetwork(ctx, schema.NetworkID(targetnode.Network), true)
+	for _, acl := range getNetworkAccessDevicePolicies(ctx, schema.NetworkID(targetnode.Network)) {
+		if !acl.Enabled {
+			continue
+		}
+		dstTags := ConvAclTagToValueMap(acl.Dst)
+		_, granted := dstTags["*"]
+		for egressID := range routed {
+			if _, ok := dstTags[egressID]; ok {
+				granted = true
+			}
+		}
+		if !granted {
+			continue
+		}
+		dst4, dst6 := getSelectedEgressIPNets(acl.Dst)
+		if len(dst4) == 0 && len(dst6) == 0 {
+			for _, r := range InternetEgressRanges(true) {
+				appendParsedCIDRToFamilies(r, &dst4, &dst6)
+			}
+		}
+		src4, src6 := collectDeviceAclSrcIPs(acl, taggedNodes, targetnode.ID.String())
+		aclRule, ok := pruneAclRuleFamilies(models.AclRule{
+			ID:              fmt.Sprintf("%s-inet-gw-internal-rule#%s", targetnode.ID.String(), acl.ID),
+			AllowedProtocol: acl.Proto,
+			AllowedPorts:    acl.Port,
+			Direction:       acl.AllowedDirection,
 			Allowed:         true,
+			IPList:          UniqueIPNetList(src4),
+			IP6List:         UniqueIPNetList(src6),
+			Dst:             dst4,
+			Dst6:            dst6,
+		})
+		if ok {
+			rules[aclRule.ID] = aclRule
 		}
-		// Enumerate the resources instead of the mesh range: the range covers
-		// user devices too, and this rule's destination is every address, so it
-		// would override any IP restriction on their user policies. User devices
-		// get internet egress from their own user-policy rules.
-		appendNodeIPsToAclRule(&aclRule, GetTagMapWithNodesByNetwork(ctx, schema.NetworkID(targetnode.Network), true)["*"], "")
-		if targetnode.NetworkRange.IP != nil && len(aclRule.IPList) > 0 {
-			_, allIpv4, _ := net.ParseCIDR(IPv4Network)
-			aclRule.Dst = append(aclRule.Dst, *allIpv4)
-		}
-		if targetnode.NetworkRange6.IP != nil && len(aclRule.IP6List) > 0 {
-			_, allIpv6, _ := net.ParseCIDR(IPv6Network)
-			aclRule.Dst6 = append(aclRule.Dst6, *allIpv6)
-		}
-		if len(aclRule.IPList) == 0 && len(aclRule.IP6List) == 0 {
-			return
-		}
-		aclRule.IPList = UniqueIPNetList(aclRule.IPList)
-		aclRule.IP6List = UniqueIPNetList(aclRule.IP6List)
-		rules[aclRule.ID] = aclRule
 	}
 	return
 }

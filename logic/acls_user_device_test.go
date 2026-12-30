@@ -180,7 +180,21 @@ func TestGetEgressRulesForNode_AllResourcesSrcExcludesUserDevice(t *testing.T) {
 // would override whatever its user policy restricts it to.
 func TestGetAclRuleForInetGw_ExcludesUserDevices(t *testing.T) {
 	originalGetTagMap := GetTagMapWithNodesByNetwork
-	t.Cleanup(func() { GetTagMapWithNodesByNetwork = originalGetTagMap })
+	originalGetDevicePolicies := getNetworkAccessDevicePolicies
+	t.Cleanup(func() {
+		GetTagMapWithNodesByNetwork = originalGetTagMap
+		getNetworkAccessDevicePolicies = originalGetDevicePolicies
+	})
+	getNetworkAccessDevicePolicies = func(ctx context.Context, netID schema.NetworkID) []models.Acl {
+		return []models.Acl{{
+			ID:               "all-nodes",
+			Enabled:          true,
+			AllowedDirection: schema.TrafficDirectionBi,
+			Proto:            schema.ALL,
+			Src:              []models.AclPolicyTag{{ID: schema.NodeTagID, Value: "*"}},
+			Dst:              []models.AclPolicyTag{{ID: schema.NodeTagID, Value: "*"}},
+		}}
+	}
 
 	gwID := uuid.New()
 	gateway := models.Node{
@@ -216,7 +230,7 @@ func TestGetAclRuleForInetGw_ExcludesUserDevices(t *testing.T) {
 	}
 
 	rules := GetAclRuleForInetGw(gateway)
-	rule, ok := rules[gwID.String()+"-inet-gw-internal-rule"]
+	rule, ok := rules[gwID.String()+"-inet-gw-internal-rule#all-nodes"]
 	if !ok {
 		t.Fatalf("expected inet gw rule, got: %+v", rules)
 	}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
+	"slices"
 
 	"github.com/gravitl/netmaker/models"
 	"github.com/gravitl/netmaker/schema"
@@ -56,6 +58,10 @@ func copyGroupMembers(grp map[schema.UserGroupID]map[string]struct{}, from, to s
 func getFwRulesForUserNodesOnGw(ctx context.Context, node models.Node, nodes []models.Node) (rules []models.FwRule) {
 	defaultUserPolicy, _ := GetDefaultPolicy(ctx, schema.NetworkID(node.Network), schema.UserPolicy)
 	userNodes := GetStaticUserNodesByNetwork(ctx, schema.NetworkID(node.Network))
+	var egs []schema.Egress
+	if !defaultUserPolicy.Enabled && len(userNodes) > 0 {
+		egs, _ = (&schema.Egress{Network: node.Network}).ListByNetwork(ctx)
+	}
 	for _, userNodeI := range userNodes {
 		if !userNodeI.StaticNode.Enabled {
 			continue
@@ -81,6 +87,7 @@ func getFwRulesForUserNodesOnGw(ctx context.Context, node models.Node, nodes []m
 			}
 			continue
 		}
+		egressPolicies := make(map[string]models.Acl)
 		for _, peer := range nodes {
 			if peer.IsUserNode || IsUserOwnedDevice(&peer) {
 				continue
@@ -91,7 +98,10 @@ func getFwRulesForUserNodesOnGw(ctx context.Context, node models.Node, nodes []m
 					peer = models.ConvertToStaticNode(peer.StaticNode)
 				}
 				for _, policy := range allowedPolicies {
-					selectedIP4, selectedIP6 := getSelectedEgressIPNets(policy.Dst)
+					egressPolicies[policy.ID] = policy
+					if !policyGrantsNode(policy, peer) {
+						continue
+					}
 					if userNodeI.StaticNode.Address != "" && peer.Address.IP != nil {
 						rules = append(rules, models.FwRule{
 							SrcIP: userNodeI.StaticNode.AddressIPNet4(),
@@ -150,130 +160,200 @@ func getFwRulesForUserNodesOnGw(ctx context.Context, node models.Node, nodes []m
 							}
 						}
 					}
-
-					// add egress ranges
-					for _, dstI := range policy.Dst {
-						if dstI.Value == "*" {
-							if userNodeI.StaticNode.Address != "" {
-								rules = append(rules, models.FwRule{
-									SrcIP:           userNodeI.StaticNode.AddressIPNet4(),
-									DstIP:           net.IPNet{},
-									AllowedProtocol: policy.Proto,
-									AllowedPorts:    policy.Port,
-									Allow:           true,
-								})
-							}
-							if userNodeI.StaticNode.Address6 != "" {
-								rules = append(rules, models.FwRule{
-									SrcIP:           userNodeI.StaticNode.AddressIPNet6(),
-									DstIP:           net.IPNet{},
-									AllowedProtocol: policy.Proto,
-									AllowedPorts:    policy.Port,
-									Allow:           true,
-								})
-							}
-							break
-						}
-						if dstI.ID == schema.EgressID {
-
-							e := schema.Egress{ID: dstI.Value}
-							err := e.Get(ctx)
-							if err != nil || !e.Status {
-								continue
-							}
-							nodeOwnsEgress := false
-							if _, ok := e.Nodes[node.ID.String()]; ok {
-								nodeOwnsEgress = true
-							}
-							// Use virtual range if peer node doesn't own the egress, otherwise use regular range
-							egressRange := e.Range
-							if !nodeOwnsEgress && e.VirtualRange != "" {
-								egressRange = e.VirtualRange
-							}
-							if egressRange != "" || IsEgressInternetGateway(e) {
-								dstI.Value = egressRange
-
-								if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-									for _, selectedCIDR := range selectedIP4 {
-										if userNodeI.StaticNode.Address != "" {
-											rules = append(rules, models.FwRule{
-												SrcIP:           userNodeI.StaticNode.AddressIPNet4(),
-												DstIP:           selectedCIDR,
-												AllowedProtocol: policy.Proto,
-												AllowedPorts:    policy.Port,
-												Allow:           true,
-											})
-										}
-									}
-									for _, selectedCIDR := range selectedIP6 {
-										if userNodeI.StaticNode.Address6 != "" {
-											rules = append(rules, models.FwRule{
-												SrcIP:           userNodeI.StaticNode.AddressIPNet6(),
-												DstIP:           selectedCIDR,
-												AllowedProtocol: policy.Proto,
-												AllowedPorts:    policy.Port,
-												Allow:           true,
-											})
-										}
-									}
-									continue
-								}
-								var dst4, dst6 []net.IPNet
-								AppendEgressPolicyRange(e, egressRange, &dst4, &dst6)
-								for _, cidr := range dst4 {
-									if userNodeI.StaticNode.Address != "" {
-										rules = append(rules, models.FwRule{
-											SrcIP:           userNodeI.StaticNode.AddressIPNet4(),
-											DstIP:           cidr,
-											AllowedProtocol: policy.Proto,
-											AllowedPorts:    policy.Port,
-											Allow:           true,
-										})
-									}
-								}
-								for _, cidr := range dst6 {
-									if userNodeI.StaticNode.Address6 != "" {
-										rules = append(rules, models.FwRule{
-											SrcIP:           userNodeI.StaticNode.AddressIPNet6(),
-											DstIP:           cidr,
-											AllowedProtocol: policy.Proto,
-											AllowedPorts:    policy.Port,
-											Allow:           true,
-										})
-									}
-								}
-							} else if HasEgressDomainAns(e) {
-								for _, domainAns := range AllDomainAnsFromEgress(e) {
-									dstI.Value = domainAns
-
-									ip, cidr, err := net.ParseCIDR(dstI.Value)
-									if err == nil {
-										if ip.To4() != nil && userNodeI.StaticNode.Address != "" {
-											rules = append(rules, models.FwRule{
-												SrcIP:           userNodeI.StaticNode.AddressIPNet4(),
-												DstIP:           *cidr,
-												AllowedProtocol: policy.Proto,
-												AllowedPorts:    policy.Port,
-												Allow:           true,
-											})
-										} else if ip.To16() != nil && userNodeI.StaticNode.Address6 != "" {
-											rules = append(rules, models.FwRule{
-												SrcIP:           userNodeI.StaticNode.AddressIPNet6(),
-												DstIP:           *cidr,
-												AllowedProtocol: policy.Proto,
-												AllowedPorts:    policy.Port,
-												Allow:           true,
-											})
-										}
-									}
-								}
-							}
-
-						}
-					}
-
 				}
+			}
+		}
+		for _, policy := range egressPolicies {
+			var dst4, dst6 []net.IPNet
+			if _, all := ConvAclTagToValueMap(policy.Dst)["*"]; all {
+				// All resources: no destination, so any.
+				dst4, dst6 = []net.IPNet{{}}, []net.IPNet{{}}
+			} else {
+				dst4, dst6 = userPolicyEgressDsts(&node, policy, withoutInternetEgresses(egs), true)
+				dst4 = UniqueIPNetList(filterAclInDsts(node, dst4))
+				dst6 = UniqueIPNetList(filterAclInDsts(node, dst6))
+			}
+			if userNodeI.StaticNode.Address != "" {
+				for _, cidr := range dst4 {
+					rules = append(rules, userDeviceFwRule(userNodeI.StaticNode.AddressIPNet4(), cidr, policy))
+				}
+			}
+			if userNodeI.StaticNode.Address6 != "" {
+				for _, cidr := range dst6 {
+					rules = append(rules, userDeviceFwRule(userNodeI.StaticNode.AddressIPNet6(), cidr, policy))
+				}
+			}
+		}
+	}
+	return
+}
 
+// policyGrantsNode reports whether a policy's destination names peer itself, by
+// ID, tag or all resources. IsUserAllowedToCommunicate also returns policies that
+// only name an egress peer routes, or an extclient attached to it. Those need
+// WireGuard peering with peer, but do not grant access to its overlay address.
+func policyGrantsNode(policy models.Acl, peer models.Node) bool {
+	dst := ConvAclTagToValueMap(policy.Dst)
+	if _, ok := dst["*"]; ok {
+		return true
+	}
+	id := peer.ID.String()
+	if peer.IsStatic {
+		peer = models.ConvertToStaticNode(peer.StaticNode)
+		id = peer.StaticNode.ClientID
+	}
+	if _, ok := dst[id]; ok {
+		return true
+	}
+	if peer.IsGw || peer.IsIngressGateway {
+		if _, ok := dst[fmt.Sprintf("%s.%s", peer.Network, models.GwTagName)]; ok {
+			return true
+		}
+	}
+	if peer.Mutex != nil {
+		peer.Mutex.Lock()
+		defer peer.Mutex.Unlock()
+	}
+	for tag := range peer.Tags {
+		if _, ok := dst[tag.String()]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// userPolicyEgressDsts returns the egress ranges a user policy grants as seen from
+// node: the virtual range when another node routes the egress, and the selected
+// IPs inside the range instead of all of it when the policy has any. Internet egress and ranges
+// overlapping the mesh are left out for egresses other nodes route, because here
+// they would open node's own exit or its peers. remoteSelected says whether to
+// include selected IPs of those egresses at all: only the gateway a client is
+// attached to needs them.
+func userPolicyEgressDsts(node *models.Node, policy models.Acl, egs []schema.Egress, remoteSelected bool) (dst4, dst6 []net.IPNet) {
+	selected4, selected6 := getSelectedEgressIPNets(policy.Dst)
+	hasSelected := len(selected4) > 0 || len(selected6) > 0
+	dstTags := ConvAclTagToValueMap(policy.Dst)
+	_, all := dstTags["*"]
+	for i := range egs {
+		e := egs[i]
+		if _, ok := dstTags[e.ID]; !e.Status || (!ok && !all) {
+			continue
+		}
+		routes, internet := nodeRoutesEgress(node, &e), IsEgressInternetGateway(e)
+		if !routes && (internet || (hasSelected && !remoteSelected)) {
+			continue
+		}
+		var e4, e6 []net.IPNet
+		egressRange := e.Range
+		if !routes && e.VirtualRange != "" {
+			egressRange = e.VirtualRange
+		}
+		switch {
+		case hasSelected && internet:
+			e4, e6 = selectedIPsForInternet(node, policy, egs)
+		case hasSelected:
+			e4, e6 = selectedIPsInEgress(e, selected4, selected6)
+		case egressRange != "" || internet:
+			AppendEgressPolicyRange(e, egressRange, &e4, &e6)
+		default:
+			for _, domainAns := range AllDomainAnsFromEgress(e) {
+				appendParsedCIDRToFamilies(domainAns, &e4, &e6)
+			}
+		}
+		if !routes {
+			e4, e6 = filterAclInDsts(*node, e4), filterAclInDsts(*node, e6)
+		}
+		dst4, dst6 = append(dst4, e4...), append(dst6, e6...)
+	}
+	return
+}
+
+// selectedIPsInEgress returns the part of a policy's selected IPs that lies in e.
+// The selection is shared by every egress in the policy, so an IP of one egress
+// must not be allowed on the routing node of another. Internet egress has no range
+// of its own and gets nothing here, see selectedIPsForInternet.
+func selectedIPsInEgress(e schema.Egress, selected4, selected6 []net.IPNet) (in4, in6 []net.IPNet) {
+	range4, range6 := specificEgressRanges(e)
+	return intersectIPNets(selected4, range4), intersectIPNets(selected6, range6)
+}
+
+func specificEgressRanges(e schema.Egress) (range4, range6 []net.IPNet) {
+	if IsEgressInternetGateway(e) {
+		return
+	}
+	if e.Range != "" {
+		AppendEgressPolicyRange(e, e.Range, &range4, &range6)
+		return
+	}
+	for _, domainAns := range AllDomainAnsFromEgress(e) {
+		appendParsedCIDRToFamilies(domainAns, &range4, &range6)
+	}
+	return
+}
+
+// nonPublicPrefixes never belong to the internet.
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::ffff:0:0/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// selectedIPsForInternet returns the selected IPs of a policy that its internet
+// egress may carry. Netclient accepts them as explicit destinations, without the
+// guard it puts on a default route, so only public addresses qualify. The mesh and
+// anything in a specific egress of the same policy, even a disabled one, do not.
+// A selected range that only partly overlaps one of these is left out entirely.
+func selectedIPsForInternet(node *models.Node, policy models.Acl, egs []schema.Egress) (in4, in6 []net.IPNet) {
+	excluded := append([]netip.Prefix(nil), nonPublicPrefixes...)
+	exclude := func(nets ...net.IPNet) {
+		for _, n := range nets {
+			if prefix, err := netip.ParsePrefix(n.String()); err == nil {
+				excluded = append(excluded, prefix)
+			}
+		}
+	}
+	exclude(node.NetworkRange, node.NetworkRange6)
+	for _, e := range egs {
+		if egressMatchesPolicyDst(e, policy.Dst) {
+			range4, range6 := specificEgressRanges(e)
+			exclude(range4...)
+			exclude(range6...)
+		}
+	}
+	public := func(selected []net.IPNet) (out []net.IPNet) {
+		for _, n := range selected {
+			prefix, err := netip.ParsePrefix(n.String())
+			if err == nil && !slices.ContainsFunc(excluded, prefix.Overlaps) {
+				out = append(out, n)
+			}
+		}
+		return
+	}
+	selected4, selected6 := getSelectedEgressIPNets(policy.Dst)
+	return public(selected4), public(selected6)
+}
+
+func intersectIPNets(a, b []net.IPNet) (out []net.IPNet) {
+	for i := range a {
+		for j := range b {
+			if cidrContainsCIDR(&b[j], &a[i]) {
+				out = append(out, a[i])
+			} else if cidrContainsCIDR(&a[i], &b[j]) {
+				out = append(out, b[j])
 			}
 		}
 	}
@@ -602,7 +682,6 @@ func getEgressUserRulesForNode(ctx context.Context, targetnode *models.Node,
 				if !acl.Enabled {
 					continue
 				}
-				selectedIP4, selectedIP6 := getSelectedEgressIPNets(acl.Dst)
 				r := models.AclRule{
 					ID:              acl.ID,
 					AllowedProtocol: acl.Proto,
@@ -617,45 +696,22 @@ func getEgressUserRulesForNode(ctx context.Context, targetnode *models.Node,
 				if userNode.StaticNode.Address6 != "" {
 					r.IP6List = append(r.IP6List, userNode.StaticNode.AddressIPNet6())
 				}
-				for _, dstI := range acl.Dst {
-					if dstI.ID == schema.EgressID {
-						e := schema.Egress{ID: dstI.Value}
-						err := e.Get(ctx)
-						if err != nil {
-							continue
+				// All resources means every egress this node routes, so even
+				// that policy lists its destinations. Only All Users leaves
+				// them empty.
+				r.Dst, r.Dst6 = userPolicyEgressDsts(targetnode, acl, egs, false)
+				selected4, selected6 := getSelectedEgressIPNets(acl.Dst)
+				if targetnode.IsInternetGateway && len(selected4) == 0 && len(selected6) == 0 {
+					// Node-level internet gateways have no egress to list.
+					if _, all := ConvAclTagToValueMap(acl.Dst)["*"]; all {
+						for _, internetRange := range InternetEgressRanges(true) {
+							appendParsedCIDRToFamilies(internetRange, &r.Dst, &r.Dst6)
 						}
-						nodeOwnsEgress := nodeRoutesEgress(targetnode, &e)
-						// Use virtual range if target node doesn't own the egress, otherwise use regular range
-						egressRange := e.Range
-						if !nodeOwnsEgress && e.VirtualRange != "" {
-							egressRange = e.VirtualRange
-						}
-						if egressRange != "" || IsEgressInternetGateway(e) {
-							if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-								r.Dst = append(r.Dst, selectedIP4...)
-								r.Dst6 = append(r.Dst6, selectedIP6...)
-								continue
-							}
-							AppendEgressPolicyRange(e, egressRange, &r.Dst, &r.Dst6)
-						} else if HasEgressDomainAns(e) {
-							for _, domainAnsI := range AllDomainAnsFromEgress(e) {
-								ip, cidr, err := net.ParseCIDR(domainAnsI)
-								if err == nil {
-									if ip.To4() != nil {
-										r.Dst = append(r.Dst, *cidr)
-									} else {
-										r.Dst6 = append(r.Dst6, *cidr)
-									}
-
-								}
-							}
-						}
-
 					}
-
 				}
-				if userNode.StaticNode.Address6 != "" {
-					r.IP6List = append(r.IP6List, userNode.StaticNode.AddressIPNet6())
+				r, ok := pruneAclRuleFamilies(r)
+				if !ok {
+					continue
 				}
 				if aclRule, ok := rules[acl.ID]; ok {
 
@@ -704,7 +760,7 @@ func appendUserExtClientRemoteEgressFwdRules(
 	userGrpMap map[schema.UserGroupID]map[string]struct{},
 	rules map[string]models.AclRule,
 ) {
-	remoteEgresses := make(map[string]schema.Egress)
+	var remoteEgresses []schema.Egress
 	for _, egI := range egs {
 		if !egI.Status {
 			continue
@@ -712,7 +768,7 @@ func appendUserExtClientRemoteEgressFwdRules(
 		if nodeRoutesEgress(targetnode, &egI) {
 			continue
 		}
-		remoteEgresses[egI.ID] = egI
+		remoteEgresses = append(remoteEgresses, egI)
 	}
 	if len(remoteEgresses) == 0 {
 		return
@@ -722,42 +778,7 @@ func appendUserExtClientRemoteEgressFwdRules(
 		if !acl.Enabled {
 			continue
 		}
-		dstTags := ConvAclTagToValueMap(acl.Dst)
-		_, dstAll := dstTags["*"]
-		selectedIP4, selectedIP6 := getSelectedEgressIPNets(acl.Dst)
-
-		var dst4, dst6 []net.IPNet
-		for egID, egI := range remoteEgresses {
-			if _, ok := dstTags[egID]; !ok && !dstAll {
-				continue
-			}
-			if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-				dst4 = append(dst4, selectedIP4...)
-				dst6 = append(dst6, selectedIP6...)
-				continue
-			}
-			egressRange := egI.Range
-			if egI.VirtualRange != "" {
-				egressRange = egI.VirtualRange
-			}
-			if egressRange != "" || IsEgressInternetGateway(egI) {
-				AppendEgressPolicyRange(egI, egressRange, &dst4, &dst6)
-				continue
-			}
-			if HasEgressDomainAns(egI) {
-				for _, domainAnsI := range AllDomainAnsFromEgress(egI) {
-					ip, cidr, parseErr := net.ParseCIDR(domainAnsI)
-					if parseErr != nil {
-						continue
-					}
-					if ip.To4() != nil {
-						dst4 = append(dst4, *cidr)
-					} else {
-						dst6 = append(dst6, *cidr)
-					}
-				}
-			}
-		}
+		dst4, dst6 := userPolicyEgressDsts(targetnode, acl, remoteEgresses, true)
 		if len(dst4) == 0 && len(dst6) == 0 {
 			continue
 		}
@@ -803,7 +824,7 @@ func appendUserExtClientRemoteEgressFwdRules(
 		}
 
 		ruleID := acl.ID + "#ext-fwd"
-		aclRule := models.AclRule{
+		aclRule, ok := pruneAclRuleFamilies(models.AclRule{
 			ID:              ruleID,
 			AllowedProtocol: acl.Proto,
 			AllowedPorts:    acl.Port,
@@ -813,24 +834,12 @@ func appendUserExtClientRemoteEgressFwdRules(
 			IP6List:         UniqueIPNetList(srcIP6),
 			Dst:             UniqueIPNetList(dst4),
 			Dst6:            UniqueIPNetList(dst6),
+		})
+		if !ok {
+			continue
 		}
 		rules[ruleID] = aclRule
-
-		if acl.AllowedDirection == schema.TrafficDirectionBi &&
-			(len(aclRule.Dst) > 0 || len(aclRule.Dst6) > 0) {
-			revID := ruleID + "-reverse"
-			rules[revID] = models.AclRule{
-				ID:              revID,
-				AllowedProtocol: acl.Proto,
-				AllowedPorts:    acl.Port,
-				Direction:       acl.AllowedDirection,
-				Allowed:         true,
-				IPList:          append([]net.IPNet(nil), aclRule.Dst...),
-				IP6List:         append([]net.IPNet(nil), aclRule.Dst6...),
-				Dst:             append([]net.IPNet(nil), aclRule.IPList...),
-				Dst6:            append([]net.IPNet(nil), aclRule.IP6List...),
-			}
-		}
+		addReverseEgressAclRule(rules, aclRule)
 	}
 }
 
@@ -946,7 +955,7 @@ func getUserAclRulesForNode(ctx context.Context, targetnode *models.Node,
 						e := schema.Egress{Network: targetnode.Network}
 						eli, _ := e.ListByNetwork(ctx)
 						for _, eI := range eli {
-							if !eI.Status || len(eI.Nodes) == 0 {
+							if !eI.Status || len(eI.Nodes) == 0 || IsEgressInternetGateway(eI) {
 								continue
 							}
 							nodeOwnsEgress := false
@@ -955,9 +964,9 @@ func getUserAclRulesForNode(ctx context.Context, targetnode *models.Node,
 							}
 							if nodeOwnsEgress {
 								if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-									egressRanges4 = append(egressRanges4, selectedIP4...)
-									egressRanges6 = append(egressRanges6, selectedIP6...)
-								} else if HasEgressDomainAns(eI) && eI.Range == "" && !IsEgressInternetGateway(eI) {
+									in4, in6 := selectedIPsInEgress(eI, selectedIP4, selectedIP6)
+									egressRanges4, egressRanges6 = append(egressRanges4, in4...), append(egressRanges6, in6...)
+								} else if HasEgressDomainAns(eI) && eI.Range == "" {
 									for _, domainAnsI := range AllDomainAnsFromEgress(eI) {
 										_, cidr, err := net.ParseCIDR(domainAnsI)
 										if err == nil {
@@ -988,16 +997,16 @@ func getUserAclRulesForNode(ctx context.Context, targetnode *models.Node,
 					if dst.ID == schema.EgressID {
 						e := schema.Egress{ID: dst.Value}
 						err := e.Get(ctx)
-						if err == nil && e.Status && len(e.Nodes) > 0 {
+						if err == nil && e.Status && len(e.Nodes) > 0 && !IsEgressInternetGateway(e) {
 							nodeOwnsEgress := false
 							if _, ok := e.Nodes[targetnode.ID.String()]; ok {
 								nodeOwnsEgress = true
 							}
 							if nodeOwnsEgress {
 								if len(selectedIP4) > 0 || len(selectedIP6) > 0 {
-									egressRanges4 = append(egressRanges4, selectedIP4...)
-									egressRanges6 = append(egressRanges6, selectedIP6...)
-								} else if HasEgressDomainAns(e) && e.Range == "" && !IsEgressInternetGateway(e) {
+									in4, in6 := selectedIPsInEgress(e, selectedIP4, selectedIP6)
+									egressRanges4, egressRanges6 = append(egressRanges4, in4...), append(egressRanges6, in6...)
+								} else if HasEgressDomainAns(e) && e.Range == "" {
 									for _, domainAnsI := range AllDomainAnsFromEgress(e) {
 										_, cidr, err := net.ParseCIDR(domainAnsI)
 										if err == nil {
@@ -1032,15 +1041,17 @@ func getUserAclRulesForNode(ctx context.Context, targetnode *models.Node,
 					AllowedProtocol: acl.Proto,
 					AllowedPorts:    acl.Port,
 					Direction:       acl.AllowedDirection,
-					Dst:             []net.IPNet{targetnode.AddressIPNet4()},
-					Dst6:            []net.IPNet{targetnode.AddressIPNet6()},
 					Allowed:         true,
+					Dst:             filterAclInDsts(*targetnode, egressRanges4),
+					Dst6:            filterAclInDsts(*targetnode, egressRanges6),
 				}
-				if len(egressRanges4) > 0 {
-					r.Dst = append(r.Dst, egressRanges4...)
-				}
-				if len(egressRanges6) > 0 {
-					r.Dst6 = append(r.Dst6, egressRanges6...)
+				if policyGrantsNode(acl, *targetnode) {
+					if targetnode.Address.IP != nil {
+						r.Dst = append(r.Dst, targetnode.AddressIPNet4())
+					}
+					if targetnode.Address6.IP != nil {
+						r.Dst6 = append(r.Dst6, targetnode.AddressIPNet6())
+					}
 				}
 				// Get peers in the tags and add allowed rules
 				if userNode.StaticNode.Address != "" {
@@ -1048,6 +1059,10 @@ func getUserAclRulesForNode(ctx context.Context, targetnode *models.Node,
 				}
 				if userNode.StaticNode.Address6 != "" {
 					r.IP6List = append(r.IP6List, userNode.StaticNode.AddressIPNet6())
+				}
+				r, ok := pruneAclRuleFamilies(r)
+				if !ok {
+					continue
 				}
 				if aclRule, ok := rules[acl.ID]; ok {
 

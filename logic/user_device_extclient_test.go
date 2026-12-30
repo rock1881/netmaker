@@ -140,6 +140,7 @@ func TestGetFwRulesForUserDevicesOnGw_IncludesNonRelayedDeviceToExtClient(t *tes
 				ID:      "user-to-ext",
 				Enabled: true,
 				Proto:   schema.ALL,
+				Dst:     []models.AclPolicyTag{{ID: schema.NodeTagID, Value: "site-a"}},
 			}}
 		}
 		return false, nil

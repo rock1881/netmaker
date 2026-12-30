@@ -1,0 +1,128 @@
+name: Publish Netmaker
+
+# main     -> ghcr.io/rock1881/netmaker:main and :sha-<short commit>
+# v* tags  -> ghcr.io/rock1881/netmaker:<tag>, :sha-<short commit>, :latest and a GitHub release
+# A manual run does the same, and only for main or a tag.
+# rock1881/netclient publishes the same tags, so a server and its netclient match.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-netmaker-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/rock1881/netmaker
+  BUILDER: gravitl/go-builder:1.26.0@sha256:5ba9960b9a9cb998eade0c00d4af6d131e3309748179396d0c470c992d70be52
+
+jobs:
+  build:
+    if: github.repository == 'rock1881/netmaker' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Resolve version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+            echo "VERSION=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+          fi
+      - name: Test and build CE
+        run: |
+          mkdir -p dist
+          docker run --rm --platform "linux/$ARCH" -v "$PWD:/app" -w /app \
+            --tmpfs /app/logic/data --tmpfs /app/schema/data \
+            "$BUILDER" sh -ec '
+              go test -tags ce ./logic/... ./schema/... -count=1
+              go test -tags "ce sqlite" ./orchestrator/... -count=1
+              CGO_ENABLED=1 go build -tags ce -buildvcs=false -ldflags="-s -w" -o dist/netmaker .'
+      - name: Build image
+        run: |
+          cp LICENSE.md dist/LICENSE.md
+          docker build --platform "linux/$ARCH" -f local/acl-direction/Dockerfile.server \
+            --label org.opencontainers.image.source=https://github.com/rock1881/netmaker \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$VERSION" \
+            -t "$IMAGE:$VERSION-$ARCH" dist
+      - name: Package release downloads
+        if: github.ref_type == 'tag'
+        run: |
+          python3 scripts/release/package.py server --binary dist/netmaker --arch "$ARCH" --version "$VERSION" --output downloads
+          docker save "$IMAGE:$VERSION-$ARCH" | gzip -n > "downloads/netmaker-$VERSION-docker-linux-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.ref_type == 'tag'
+        with:
+          name: downloads-${{ matrix.arch }}
+          path: downloads/
+          if-no-files-found: error
+      - name: Push image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION-$ARCH"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Publish multi-arch image
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          sha="sha-${GITHUB_SHA::12}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"; tags=(-t "$IMAGE:$version" -t "$IMAGE:$sha" -t "$IMAGE:latest")
+          else
+            version="$sha"; tags=(-t "$IMAGE:$version" -t "$IMAGE:main")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: github.ref_type == 'tag'
+        with:
+          pattern: downloads-*
+          path: downloads
+          merge-multiple: true
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python3 scripts/release/package.py ui --version "$VERSION" --output downloads
+          (cd downloads && sha256sum ./*.tar.gz > SHA256SUMS)
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" downloads/* --clobber
+          else
+            gh release create "$VERSION" downloads/* --verify-tag --title "Netmaker $VERSION" --notes-file scripts/release/README.md
+          fi

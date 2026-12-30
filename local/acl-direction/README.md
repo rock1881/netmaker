@@ -11,6 +11,19 @@ including gateway peers. The UI patch updates the device create and edit forms
 in two reviewed v1.8.5 assets. It checks the original bytes and fails on
 unexpected inputs. Review it again before updating the upstream UI.
 
+## Egress isolation
+
+A device policy whose destination is an egress grants that egress only. The
+source still peers with the routing node over WireGuard, but reaching the node's
+own overlay address needs a policy that names the node, a tag on it, or all
+resources. Default routes are never sent to NETMAKER-ACL-IN, which filters the
+gateway's INPUT and mesh forwarding. Internet egress is allowed once, in
+NETMAKER-ACL-FWD on the routing node, for the policy's sources.
+
+Specific CIDRs of an egress that the gateway routes itself do stay in
+NETMAKER-ACL-IN. Netclient checks that chain for the gateway's own LAN address and
+for ranges on a Docker bridge.
+
 ## IPv4 address allocation
 
 New WireGuard configs use the highest free IPv4 address in the network,

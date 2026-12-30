@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -746,7 +747,18 @@ func (g *PeerGraph) PeerUpdateForHost(ctx context.Context, network string, host 
 				}
 				for id, rule := range relayedEgRules {
 					egInfo.EgressFwRules[id] = rule
-					hostPeerUpdate.FwUpdate.AclRules[id] = rule
+					// Hairpinned traffic is checked in NETMAKER-ACL-IN, which also
+					// guards this node and its peers, so copy only what is safe there.
+					aclInRule, ok := egressRuleForAclIn(node, rule)
+					if !ok {
+						continue
+					}
+					// GetUserDeviceAclRulesForNode uses the same ID for the
+					// policy's overlay destinations. Keep both.
+					if _, exists := hostPeerUpdate.FwUpdate.AclRules[id]; exists && strings.HasSuffix(id, userDeviceRuleSuffix) {
+						aclInRule.ID = id + ownedEgressAclInSuffix
+					}
+					hostPeerUpdate.FwUpdate.AclRules[aclInRule.ID] = aclInRule
 				}
 				hostPeerUpdate.FwUpdate.IsEgressGw = true
 				hostPeerUpdate.FwUpdate.EgressInfo[node.ID.String()] = egInfo
@@ -799,9 +811,9 @@ func (g *PeerGraph) PeerUpdateForHost(ctx context.Context, network string, host 
 						RangesWithMetric: rangeWithMetric,
 					},
 				}
-				if !networkAllowAll {
-					inetEgressInfo.EgressFwRules = GetAclRuleForInetGw(node)
-				}
+				// No EgressFwRules here: GetEgressRulesForNode already put the policy
+				// sources of this egress in the node's own entry, and netclient installs
+				// every entry into the same chain.
 				hostPeerUpdate.FwUpdate.EgressInfo[e.ID] = inetEgressInfo
 			}
 			if !inetEgressesPublished && IsInternetGw(node) {

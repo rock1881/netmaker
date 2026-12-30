@@ -1,6 +1,6 @@
 # Netmaker build targets for Community Edition (CE) and Enterprise Edition (EE).
 #
-# Docker image tags mirror .github/workflows/publish-docker.yml:
+# Docker image tags:
 #   CE: gravitl/netmaker:<TAG>
 #   EE: gravitl/netmaker:<TAG>-ee
 #

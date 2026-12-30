@@ -2823,7 +2823,10 @@ func TestGetEgressRulesForNode_UniMixedSrcMultiDstIPsOnDstSideNode(t *testing.T)
 // referenced as a NodeID (MacBook). Before the fix, ConvAclTagToValueMap
 // dropped the EgressID's "shape", leaving "blr-eg" as a literal map key that
 // no taggedNode lookup ever resolved, so the src-egress mesh router was
-// silently absent from IPList and the wg handshake/L4 traffic was dropped.
+// silently absent from IPList and the L4 traffic was dropped.
+//
+// The policy's destination is the egress, so the rule must not cover the routing
+// node's own overlay address.
 func TestGetAclRulesForNode_UniSrcEgressMeshIPInDstSideRule(t *testing.T) {
 	originalGetEgressByID := getEgressByID
 	originalGetEgressByNetwork := getEgressByNetwork
@@ -2937,10 +2940,13 @@ func TestGetAclRulesForNode_UniSrcEgressMeshIPInDstSideRule(t *testing.T) {
 	for _, d := range rule.Dst {
 		dstStrs[d.String()] = struct{}{}
 	}
-	for _, want := range []string{"100.64.0.20/32", "10.104.0.16/32", "10.104.0.4/32"} {
+	for _, want := range []string{"10.104.0.16/32", "10.104.0.4/32"} {
 		if _, ok := dstStrs[want]; !ok {
 			t.Fatalf("expected dst-side rule Dst to contain %s, got %v", want, rule.Dst)
 		}
+	}
+	if _, ok := dstStrs["100.64.0.20/32"]; ok {
+		t.Fatalf("an egress destination must not grant the routing node's overlay address, got %v", rule.Dst)
 	}
 	if rule.Direction != schema.TrafficDirectionUni {
 		t.Fatalf("expected Uni direction on dst-side rule, got %v", rule.Direction)
